@@ -25,6 +25,8 @@ class PadView(ctx: Context) : View(ctx) {
     private var rsy = 0f
     private var lastT = 0L
     private var ticking = false
+    private var dpadPtr = -1    // dedo que está sobre la cruceta
+    private var dpadMask = 0   // 0 = ninguna, 1 arriba, 2 derecha, 4 abajo, 8 izquierda
     private val ticker = Runnable { ticking = false; sendReport() }
     // false = orden estándar de Android y Linux; true = orden genérico para PC
     var pcMode = false
@@ -78,6 +80,7 @@ class PadView(ctx: Context) : View(ctx) {
         down.clear()
         ctls.forEach { it.vx = 0f; it.vy = 0f }
         rsx = 0f; rsy = 0f
+        dpadPtr = -1; dpadMask = 0
         if (!v) selected = null
         sendReport()
         invalidate()
@@ -119,6 +122,44 @@ class PadView(ctx: Context) : View(ctx) {
         }
     }
 
+    /** Centro, radio de brazo y radio del anillo de la cruceta; null si no están sus cuatro brazos. */
+    private fun dpadInfo(): FloatArray? {
+        val ds = ctls.filter { it.kind == 'd' }
+        if (ds.size != 4) return null
+        val mx = ds.map { it.cx * width }.average().toFloat()
+        val my = ds.map { it.cy * height }.average().toFloat()
+        val r = ds.map { rad(it) }.average().toFloat()
+        var span = 0f
+        for (c in ds) span = maxOf(span, hypot(c.cx * width - mx, c.cy * height - my))
+        return floatArrayOf(mx, my, r, span + r * 1.15f)
+    }
+
+    /**
+     * La cruceta es un solo control: la flecha se decide por dónde está el dedo respecto al centro.
+     * Al deslizar, cambia de flecha sin soltar, pero solo cuando el dedo se va claramente a otro brazo
+     * (histéresis), para que no parpadee entre dos flechas.
+     */
+    private fun dpadDir(x: Float, y: Float, prev: Int): Int {
+        val g = dpadInfo() ?: return 0
+        val dx = x - g[0]
+        val dy = y - g[1]
+        val d = g[3] * 1.85f                    // tamaño de la cruz
+        if (abs(dx) < d * 0.16f && abs(dy) < d * 0.16f) return 0
+        if (prev == 0) return if (abs(dy) >= abs(dx)) (if (dy < 0) 1 else 4) else (if (dx > 0) 2 else 8)
+        val sw = d * 0.24f
+        return when {
+            abs(dy) >= sw && abs(dy) > abs(dx) * 1.6f -> if (dy < 0) 1 else 4
+            abs(dx) >= sw && abs(dx) > abs(dy) * 1.6f -> if (dx > 0) 2 else 8
+            else -> prev
+        }
+    }
+
+    private fun setDpad(m: Int) {
+        if (m == dpadMask) return
+        dpadMask = m
+        if (m != 0) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+    }
+
     /** Cruceta en forma de cruz dentro de un anillo, con una flecha en cada brazo. */
     private fun drawDpad(cv: Canvas, ds: List<Ctl>) {
         val mx = ds.map { it.cx * width }.average().toFloat()
@@ -143,7 +184,7 @@ class PadView(ctx: Context) : View(ctx) {
         for (c in ds) {
             val cx = c.cx * width
             val cy = c.cy * height
-            if (!edit && down.values.contains(c)) {
+            if (!edit && (dpadMask and c.id) != 0) {
                 p.style = Paint.Style.FILL; p.color = 0xFF4C7DFF.toInt()
                 cv.drawRoundRect(cx - half, cy - half, cx + half, cy + half, half * .35f, half * .35f, p)
             }
@@ -166,23 +207,33 @@ class PadView(ctx: Context) : View(ctx) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
-                val c = ctls.lastOrNull { hit(it, e.getX(i), e.getY(i)) }
+                val x = e.getX(i)
+                val y = e.getY(i)
+                val g = if (edit) null else dpadInfo()
+                val c = ctls.lastOrNull { hit(it, x, y) && (it.kind != 'd' || g == null) }
                 if (c != null) {
                     down[e.getPointerId(i)] = c
                     if (edit) selected = c else {
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         if (c.kind == 'g') onToggleGyro?.invoke()
                     }
+                } else if (g != null && dpadPtr == -1 && hypot(x - g[0], y - g[1]) <= g[3]) {
+                    dpadPtr = e.getPointerId(i)
+                    setDpad(dpadDir(x, y, 0))
                 } else if (edit) selected = null
             }
             MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) {
-                val c = down[e.getPointerId(i)] ?: continue
+                val pid = e.getPointerId(i)
+                if (pid == dpadPtr) { setDpad(dpadDir(e.getX(i), e.getY(i), dpadMask)); continue }
+                val c = down[pid] ?: continue
                 move(c, e.getX(i), e.getY(i))
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                down.remove(e.getPointerId(e.actionIndex))?.let { it.vx = 0f; it.vy = 0f }
+                val pid = e.getPointerId(e.actionIndex)
+                if (pid == dpadPtr) { dpadPtr = -1; dpadMask = 0 }
+                else down.remove(pid)?.let { it.vx = 0f; it.vy = 0f }
             }
-            MotionEvent.ACTION_CANCEL -> { down.clear(); ctls.forEach { it.vx = 0f; it.vy = 0f } }
+            MotionEvent.ACTION_CANCEL -> { down.clear(); dpadPtr = -1; dpadMask = 0; ctls.forEach { it.vx = 0f; it.vy = 0f } }
         }
         sendReport()
         invalidate()
@@ -259,6 +310,7 @@ class PadView(ctx: Context) : View(ctx) {
             ax[2] = (ax[2] + gx * 127).roundToInt().coerceIn(-127, 127)
             ax[3] = (ax[3] + gy * 127).roundToInt().coerceIn(-127, 127)
         }
+        if (!edit) mask = mask or dpadMask
         val hat = when (mask) { 1 -> 1; 3 -> 2; 2 -> 3; 6 -> 4; 4 -> 5; 12 -> 6; 8 -> 7; 9 -> 8; else -> 0 }
         val r = byteArrayOf(b.toByte(), (b shr 8).toByte(), hat.toByte(),
             ax[0].toByte(), ax[1].toByte(), ax[2].toByte(), ax[3].toByte(),
