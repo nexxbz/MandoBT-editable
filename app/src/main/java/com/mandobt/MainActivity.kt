@@ -98,8 +98,8 @@ class MainActivity : Activity() {
         }
         editBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; visibility = View.GONE
-            addView(small("Más grande") { pad.selected?.let { it.size = (it.size * 1.1f).coerceAtMost(.35f); pad.invalidate() } }, LinearLayout.LayoutParams(-2, dp(40)))
-            addView(small("Más pequeño") { pad.selected?.let { it.size = (it.size / 1.1f).coerceAtLeast(.03f); pad.invalidate() } }, LinearLayout.LayoutParams(-2, dp(40)))
+            addView(small("Tamaño +") { pad.resizeSelected(1.1f) }, LinearLayout.LayoutParams(-2, dp(40)))
+            addView(small("Tamaño −") { pad.resizeSelected(1f / 1.1f) }, LinearLayout.LayoutParams(-2, dp(40)))
             addView(small("Guardar") { guardarActual() }, LinearLayout.LayoutParams(-2, dp(40)))
             addView(small("Restablecer") {
                 prefs.edit().remove("layout_$cur").apply()
@@ -237,7 +237,7 @@ class MainActivity : Activity() {
         if (on) {
             val s = sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
             if (s == null) { toast("Este teléfono no tiene giroscopio"); activo = false }
-            else sm.registerListener(gyroListener, s, SensorManager.SENSOR_DELAY_GAME)
+            else sm?.registerListener(gyroListener, s, SensorManager.SENSOR_DELAY_GAME)
         }
         pad.gyroOn = activo
         pad.setGyro(0f, 0f)
@@ -461,9 +461,10 @@ class MainActivity : Activity() {
             val info = Updater.latest(repo)
             runOnUiThread {
                 when {
-                    info == null -> if (manual) toast("No se pudo consultar GitHub. Revisa el repositorio (debe ser público) y la conexión.")
+                    info == null -> { if (manual) toast("No se pudo consultar GitHub. Revisa el repositorio (debe ser público) y la conexión.") }
                     info.num > versionActual() -> mostrarActualizacion(info)
                     manual -> toast("Ya tienes la última versión (v${versionActual()}).")
+                    else -> Unit
                 }
             }
         }.start()

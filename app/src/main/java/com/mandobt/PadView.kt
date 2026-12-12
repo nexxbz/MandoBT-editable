@@ -27,6 +27,8 @@ class PadView(ctx: Context) : View(ctx) {
     private var ticking = false
     private var dpadPtr = -1    // dedo que está sobre la cruceta
     private var dpadMask = 0   // 0 = ninguna, 1 arriba, 2 derecha, 4 abajo, 8 izquierda
+    private var dragX = 0f     // último punto del dedo al mover la cruceta completa (edición)
+    private var dragY = 0f
     private val ticker = Runnable { ticking = false; sendReport() }
     // false = orden estándar de Android y Linux; true = orden genérico para PC
     var pcMode = false
@@ -73,6 +75,25 @@ class PadView(ctx: Context) : View(ctx) {
         val r = rad(c)
         return if (c.kind == 'r') abs(x - cx) <= r * 1.2f && abs(y - cy) <= r * .65f
         else hypot(x - cx, y - cy) <= r * (if (c.kind == 's') 1.2f else 1f)
+    }
+
+    /** Cambia el tamaño del control seleccionado. La cruceta se escala completa para no deformarse. */
+    fun resizeSelected(f: Float) {
+        val s = selected ?: return
+        val ds = ctls.filter { it.kind == 'd' }
+        if (s.kind == 'd' && ds.size == 4) {
+            val mx = ds.map { it.cx }.average().toFloat()
+            val my = ds.map { it.cy }.average().toFloat()
+            val k = (s.size * f).coerceIn(.03f, .2f) / s.size
+            for (c in ds) {
+                c.cx = (mx + (c.cx - mx) * k).coerceIn(.03f, .97f)
+                c.cy = (my + (c.cy - my) * k).coerceIn(.05f, .95f)
+                c.size = c.size * k
+            }
+        } else {
+            s.size = (s.size * f).coerceIn(.03f, .35f)
+        }
+        invalidate()
     }
 
     fun setEdit(v: Boolean) {
@@ -189,17 +210,17 @@ class PadView(ctx: Context) : View(ctx) {
                 cv.drawRoundRect(cx - half, cy - half, cx + half, cy + half, half * .35f, half * .35f, p)
             }
             p.style = Paint.Style.FILL; p.color = 0xFFB4BCD2.toInt()
-            val t = r * .38f
+            val t = maxOf(r * .38f, 7f)
             val ang = when (c.id) { 2 -> 90f; 4 -> 180f; 8 -> 270f; else -> 0f }
             cv.save(); cv.rotate(ang, cx, cy)
             val path = Path()
             path.moveTo(cx, cy - t); path.lineTo(cx + t * .95f, cy + t * .65f); path.lineTo(cx - t * .95f, cy + t * .65f); path.close()
             cv.drawPath(path, p)
             cv.restore()
-            if (edit && c === selected) {
-                p.style = Paint.Style.STROKE; p.strokeWidth = 5f; p.color = 0xFFFFD83B.toInt()
-                cv.drawRoundRect(cx - half, cy - half, cx + half, cy + half, half * .35f, half * .35f, p)
-            }
+        }
+        if (edit && selected?.kind == 'd') {
+            p.style = Paint.Style.STROKE; p.strokeWidth = 5f; p.color = 0xFFFFD83B.toInt()
+            cv.drawCircle(mx, my, span + r * 1.15f, p)
         }
     }
 
@@ -210,9 +231,14 @@ class PadView(ctx: Context) : View(ctx) {
                 val x = e.getX(i)
                 val y = e.getY(i)
                 val g = if (edit) null else dpadInfo()
-                val c = ctls.lastOrNull { hit(it, x, y) && (it.kind != 'd' || g == null) }
+                var c = ctls.lastOrNull { hit(it, x, y) && (it.kind != 'd' || g == null) }
+                if (c == null && edit) {
+                    val gi = dpadInfo()
+                    if (gi != null && hypot(x - gi[0], y - gi[1]) <= gi[3]) c = ctls.first { it.kind == 'd' }
+                }
                 if (c != null) {
                     down[e.getPointerId(i)] = c
+                    if (c.kind == 'd') { dragX = x; dragY = y }
                     if (edit) selected = c else {
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         if (c.kind == 'g') onToggleGyro?.invoke()
@@ -242,6 +268,18 @@ class PadView(ctx: Context) : View(ctx) {
 
     private fun move(c: Ctl, x: Float, y: Float) {
         if (edit) {
+            if (c.kind == 'd') {
+                val ds = ctls.filter { it.kind == 'd' }
+                var dx = (x - dragX) / width
+                var dy = (y - dragY) / height
+                for (a in ds) {
+                    dx = dx.coerceIn(.03f - a.cx, .97f - a.cx)
+                    dy = dy.coerceIn(.05f - a.cy, .95f - a.cy)
+                }
+                for (a in ds) { a.cx += dx; a.cy += dy }
+                dragX = x; dragY = y
+                return
+            }
             c.cx = (x / width).coerceIn(.03f, .97f)
             c.cy = (y / height).coerceIn(.05f, .95f)
         } else if (c.kind == 's') {
