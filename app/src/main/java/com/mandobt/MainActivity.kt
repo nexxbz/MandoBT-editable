@@ -316,6 +316,7 @@ class MainActivity : Activity() {
             val g = sv("gain", 100)
             val j = org.json.JSONObject().put("gain", g).put("gain_r", sv("gain_r", g))
                 .put("dead", sv("dead", 8)).put("gyro", sv("gyro", 100)).put("gyroinv", svb("gyroinv"))
+                .put("smooth", sv("smooth", 35)).put("curve", sv("curve", 150))
             prefs.edit().putString("pfs_$name", j.toString()).apply()
         }
         prefs.edit().putString("perfiles", org.json.JSONArray(l).toString())
@@ -511,6 +512,8 @@ class MainActivity : Activity() {
         pad.gain = sv("gain", 100) / 100f
         pad.gainRight = sv("gain_r", sv("gain", 100)) / 100f
         pad.dead = sv("dead", 8) / 100f
+        pad.camSmooth = sv("smooth", 35) / 100f
+        pad.camCurve = sv("curve", 150) / 100f
         gyroK = sv("gyro", 100) / 100f / 3f
         gyroInvF = if (svb("gyroinv")) -1f else 1f
         pad.pcMode = prefs.getBoolean("pcmode", false)
@@ -547,6 +550,8 @@ class MainActivity : Activity() {
         })
         seek("Sensibilidad al caminar (palanca izquierda)", "gain", 100, 20, 200)
         seek("Sensibilidad de la cámara (palanca derecha)", "gain_r", sv("gain", 100), 20, 200)
+        seek("Suavizado de la cámara", "smooth", 35, 0, 100)
+        seek("Precisión fina de la cámara (curva)", "curve", 150, 100, 250)
         seek("Zona muerta de palancas", "dead", 8, 0, 30)
         seek("Velocidad del ratón", "mouse", 150, 50, 400, false)
         seek("Velocidad de desplazamiento", "scroll", 100, 30, 300, false)

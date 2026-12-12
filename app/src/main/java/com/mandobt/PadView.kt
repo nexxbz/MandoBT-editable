@@ -19,6 +19,13 @@ class PadView(ctx: Context) : View(ctx) {
     var gain = 1f          // sensibilidad de la palanca izquierda (caminar)
     var gainRight = 1f     // sensibilidad de la palanca derecha (cámara)
     var dead = .08f
+    var camSmooth = .35f   // suavizado de la cámara: 0 = directo, 1 = muy suave
+    var camCurve = 1.5f    // curva de la cámara: 1 = lineal, más alto = más fino cerca del centro
+    private var rsx = 0f   // salida suavizada de la cámara (-1..1)
+    private var rsy = 0f
+    private var lastT = 0L
+    private var ticking = false
+    private val ticker = Runnable { ticking = false; sendReport() }
     // false = orden estándar de Android y Linux; true = orden genérico para PC
     var pcMode = false
     var gyroOn = false
@@ -70,6 +77,7 @@ class PadView(ctx: Context) : View(ctx) {
         edit = v
         down.clear()
         ctls.forEach { it.vx = 0f; it.vy = 0f }
+        rsx = 0f; rsy = 0f
         if (!v) selected = null
         sendReport()
         invalidate()
@@ -78,7 +86,10 @@ class PadView(ctx: Context) : View(ctx) {
     override fun onDraw(cv: Canvas) {
         cv.drawColor(0xFF12151C.toInt())
         p.textAlign = Paint.Align.CENTER
+        val dp4 = ctls.filter { it.kind == 'd' }
+        if (dp4.size == 4) drawDpad(cv, dp4)
         for (c in ctls) {
+            if (c.kind == 'd') continue
             val cx = c.cx * width
             val cy = c.cy * height
             val r = rad(c)
@@ -104,6 +115,49 @@ class PadView(ctx: Context) : View(ctx) {
                 p.color = 0xFFEDF1FF.toInt()
                 p.textSize = if (c.kind == 'r') r * .7f else r * .8f
                 cv.drawText(c.label, cx, cy + p.textSize * .35f, p)
+            }
+        }
+    }
+
+    /** Cruceta en forma de cruz dentro de un anillo, con una flecha en cada brazo. */
+    private fun drawDpad(cv: Canvas, ds: List<Ctl>) {
+        val mx = ds.map { it.cx * width }.average().toFloat()
+        val my = ds.map { it.cy * height }.average().toFloat()
+        val r = ds.map { rad(it) }.average().toFloat()
+        val half = r * 0.95f
+        var span = 0f
+        for (c in ds) span = maxOf(span, hypot(c.cx * width - mx, c.cy * height - my))
+        // anillo
+        p.style = Paint.Style.STROKE; p.strokeWidth = 3f; p.color = 0xFF5A6478.toInt()
+        cv.drawCircle(mx, my, span + r * 1.15f, p)
+        // cruz: centro y brazos
+        p.style = Paint.Style.FILL; p.color = 0xFF3E4659.toInt()
+        cv.drawRoundRect(mx - half, my - half, mx + half, my + half, half * .35f, half * .35f, p)
+        for (c in ds) {
+            val cx = c.cx * width
+            val cy = c.cy * height
+            val aligned = abs(cx - mx) < half || abs(cy - my) < half
+            if (aligned) cv.drawRoundRect(minOf(mx, cx) - half, minOf(my, cy) - half, maxOf(mx, cx) + half, maxOf(my, cy) + half, half * .35f, half * .35f, p)
+        }
+        // brazo pulsado, flecha y selección al editar
+        for (c in ds) {
+            val cx = c.cx * width
+            val cy = c.cy * height
+            if (!edit && down.values.contains(c)) {
+                p.style = Paint.Style.FILL; p.color = 0xFF4C7DFF.toInt()
+                cv.drawRoundRect(cx - half, cy - half, cx + half, cy + half, half * .35f, half * .35f, p)
+            }
+            p.style = Paint.Style.FILL; p.color = 0xFFB4BCD2.toInt()
+            val t = r * .38f
+            val ang = when (c.id) { 2 -> 90f; 4 -> 180f; 8 -> 270f; else -> 0f }
+            cv.save(); cv.rotate(ang, cx, cy)
+            val path = Path()
+            path.moveTo(cx, cy - t); path.lineTo(cx + t * .95f, cy + t * .65f); path.lineTo(cx - t * .95f, cy + t * .65f); path.close()
+            cv.drawPath(path, p)
+            cv.restore()
+            if (edit && c === selected) {
+                p.style = Paint.Style.STROKE; p.strokeWidth = 5f; p.color = 0xFFFFD83B.toInt()
+                cv.drawRoundRect(cx - half, cy - half, cx + half, cy + half, half * .35f, half * .35f, p)
             }
         }
     }
@@ -155,6 +209,8 @@ class PadView(ctx: Context) : View(ctx) {
         val ax = IntArray(4)
         var gas = 0
         var brk = 0
+        var tx = 0f
+        var ty = 0f
         if (!edit) for (c in down.values) when (c.kind) {
             'b', 'r' -> {
                 b = b or (1 shl bitOf(c))
@@ -165,13 +221,40 @@ class PadView(ctx: Context) : View(ctx) {
             's' -> {
                 val m = hypot(c.vx, c.vy)
                 if (m > dead) {
-                    val g = if (c.id == 1) gainRight else gain
-                    val k = (((m - dead) / (1f - dead)) * g).coerceAtMost(1f) / m
-                    ax[c.id * 2] = (c.vx * k * 127).roundToInt().coerceIn(-127, 127)
-                    ax[c.id * 2 + 1] = (c.vy * k * 127).roundToInt().coerceIn(-127, 127)
+                    val norm = ((m - dead) / (1f - dead)).coerceIn(0f, 1f)
+                    if (c.id == 1) {
+                        // cámara: curva (más fina cerca del centro) y luego sensibilidad
+                        val curved = Math.pow(norm.toDouble(), camCurve.toDouble()).toFloat()
+                        val k = (curved * gainRight).coerceAtMost(1f) / m
+                        tx = c.vx * k
+                        ty = c.vy * k
+                    } else {
+                        val k = (norm * gain).coerceAtMost(1f) / m
+                        ax[0] = (c.vx * k * 127).roundToInt().coerceIn(-127, 127)
+                        ax[1] = (c.vy * k * 127).roundToInt().coerceIn(-127, 127)
+                    }
                 }
             }
         }
+        if (!edit) {
+            // suavizado de la cámara según el tiempo real entre actualizaciones
+            val now = System.nanoTime()
+            val dt = if (lastT == 0L) 0.016f else ((now - lastT) / 1e9f).coerceIn(0.001f, 0.05f)
+            lastT = now
+            val idle = tx == 0f && ty == 0f
+            val tau = camSmooth * 0.08f * (if (idle) 0.5f else 1f)
+            val a = if (tau <= 0f) 1f else 1f - kotlin.math.exp(-dt / tau)
+            rsx += (tx - rsx) * a
+            rsy += (ty - rsy) * a
+            if (idle) {
+                if (abs(rsx) < .004f) rsx = 0f
+                if (abs(rsy) < .004f) rsy = 0f
+            }
+            ax[2] = (rsx * 127).roundToInt().coerceIn(-127, 127)
+            ax[3] = (rsy * 127).roundToInt().coerceIn(-127, 127)
+            // mientras la cámara se está acomodando, se sigue enviando a la velocidad de la pantalla
+            if ((abs(tx - rsx) > .003f || abs(ty - rsy) > .003f) && !ticking) { ticking = true; postOnAnimation(ticker) }
+        } else { rsx = 0f; rsy = 0f; lastT = 0L }
         if (!edit && gyroOn) {
             ax[2] = (ax[2] + gx * 127).roundToInt().coerceIn(-127, 127)
             ax[3] = (ax[3] + gy * 127).roundToInt().coerceIn(-127, 127)
